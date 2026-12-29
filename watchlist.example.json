@@ -1,0 +1,12 @@
+{
+  "memory_free_entity": "sensor.memory_free",
+  "safety_entities": [
+    "binary_sensor.kitchen_water_leak",
+    "binary_sensor.bathroom_water_leak",
+    "binary_sensor.hallway_smoke"
+  ],
+  "battery_entities": [
+    "sensor.front_door_battery",
+    "sensor.kitchen_water_leak_battery"
+  ]
+}
