@@ -81,64 +81,81 @@ def ws_command(
     if u.scheme != "http" or not u.hostname:
         raise RuntimeError("ws_command requires a plain http:// HASS_URL")
     sock = socket.create_connection((u.hostname, u.port or 80), timeout=timeout)
-    key = base64.b64encode(os.urandom(16)).decode()
-    sock.sendall(
-        (
-            f"GET /api/websocket HTTP/1.1\r\n"
-            f"Host: {u.hostname}:{u.port or 80}\r\n"
-            f"Upgrade: websocket\r\n"
-            f"Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            f"Sec-WebSocket-Version: 13\r\n\r\n"
-        ).encode()
-    )
-    buf = b""
-    while b"\r\n\r\n" not in buf:
-        chunk = sock.recv(4096)
-        if not chunk:
-            raise RuntimeError("websocket handshake closed")
-        buf += chunk
-    head, buf = buf.split(b"\r\n\r\n", 1)
-    if b" 101 " not in head.split(b"\r\n", 1)[0]:
-        raise RuntimeError("websocket handshake refused")
-
-    def read_exact(n: int) -> bytes:
-        nonlocal buf
-        while len(buf) < n:
-            chunk = sock.recv(65536)
-            if not chunk:
-                raise RuntimeError("websocket closed")
-            buf += chunk
-        out, buf = buf[:n], buf[n:]
-        return out
-
-    def recv() -> Any:
-        data = b""
-        while True:
-            b1, b2 = read_exact(2)
-            n = b2 & 0x7F
-            if n == 126:
-                n = struct.unpack(">H", read_exact(2))[0]
-            elif n == 127:
-                n = struct.unpack(">Q", read_exact(8))[0]
-            data += read_exact(n)
-            if b1 & 0x80:
-                return json.loads(data.decode("utf-8"))
-
-    def send(obj: dict[str, Any]) -> None:
-        payload = json.dumps(obj).encode("utf-8")
-        mask = os.urandom(4)
-        n = len(payload)
-        hdr = bytes([0x81]) + (
-            bytes([0x80 | n])
-            if n < 126
-            else bytes([0x80 | 126]) + struct.pack(">H", n)
-            if n < 65536
-            else bytes([0x80 | 127]) + struct.pack(">Q", n)
-        )
-        sock.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
-
+    upgraded = False
     try:
+        key = base64.b64encode(os.urandom(16)).decode()
+        sock.sendall(
+            (
+                f"GET /api/websocket HTTP/1.1\r\n"
+                f"Host: {u.hostname}:{u.port or 80}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode()
+        )
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("websocket handshake closed")
+            buf += chunk
+        head, buf = buf.split(b"\r\n\r\n", 1)
+        if b" 101 " not in head.split(b"\r\n", 1)[0]:
+            raise RuntimeError("websocket handshake refused")
+        upgraded = True
+
+        def read_exact(n: int) -> bytes:
+            nonlocal buf
+            while len(buf) < n:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise RuntimeError("websocket closed")
+                buf += chunk
+            out, buf = buf[:n], buf[n:]
+            return out
+
+        def send_frame(opcode: int, payload: bytes) -> None:
+            mask = os.urandom(4)
+            n = len(payload)
+            hdr = bytes([0x80 | opcode]) + (
+                bytes([0x80 | n])
+                if n < 126
+                else bytes([0x80 | 126]) + struct.pack(">H", n)
+                if n < 65536
+                else bytes([0x80 | 127]) + struct.pack(">Q", n)
+            )
+            sock.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+        def send(obj: dict[str, Any]) -> None:
+            send_frame(0x1, json.dumps(obj).encode("utf-8"))
+
+        def recv() -> Any:
+            data = b""
+            while True:
+                b1, b2 = read_exact(2)
+                opcode = b1 & 0x0F
+                masked = bool(b2 & 0x80)
+                n = b2 & 0x7F
+                if n == 126:
+                    n = struct.unpack(">H", read_exact(2))[0]
+                elif n == 127:
+                    n = struct.unpack(">Q", read_exact(8))[0]
+                mask_key = read_exact(4) if masked else b""
+                payload = read_exact(n)
+                if masked:
+                    payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+                if opcode == 0x9:  # PING -> reply with PONG
+                    send_frame(0xA, payload)
+                    continue
+                if opcode == 0xA:  # PONG -> ignore
+                    continue
+                if opcode == 0x8:  # CLOSE
+                    raise RuntimeError("websocket closed by server")
+                data += payload
+                if b1 & 0x80:
+                    return json.loads(data.decode("utf-8"))
+
         recv()
         send({"type": "auth", "access_token": tok})
         if recv().get("type") != "auth_ok":
@@ -152,6 +169,9 @@ def ws_command(
                 return msg.get("result")
     finally:
         try:
-            sock.sendall(bytes([0x88, 0x80]) + os.urandom(4))
+            if upgraded:
+                sock.sendall(bytes([0x88, 0x80]) + os.urandom(4))
+        except OSError:
+            pass
         finally:
             sock.close()

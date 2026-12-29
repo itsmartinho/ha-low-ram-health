@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import pathlib
 import sys
@@ -63,14 +64,16 @@ def evaluate_snapshot(
     mem_val = None
     if mem_eid in states:
         try:
-            mem_val = float(states[mem_eid]["state"])
+            parsed_mem = float(states[mem_eid]["state"])
+            if math.isfinite(parsed_mem):
+                mem_val = parsed_mem
         except (TypeError, ValueError):
             mem_val = None
     if mem_val is not None and mem_val < min_free_mib:
         miss_counts["low_ram"] = miss_counts.get("low_ram", 0) + 1
         if miss_counts["low_ram"] == 2:
             alerts.append({"level": "warn", "key": "low_ram", "message": f"Host free RAM low: {mem_val:.1f} MiB (< {min_free_mib} MiB)"})
-    else:
+    elif mem_val is not None:
         miss_counts.pop("low_ram", None)
 
     # 3. Low batteries (quietly tracked in state for weekly summary)
@@ -80,6 +83,8 @@ def evaluate_snapshot(
         try:
             val = float(raw)
         except (TypeError, ValueError):
+            continue
+        if not math.isfinite(val):
             continue
         if val <= low_battery_pct:
             low_batteries[eid] = val
@@ -115,7 +120,14 @@ def main(argv: list[str] | None = None) -> int:
 
     wl = json.loads(pathlib.Path(args.watchlist).read_text(encoding="utf-8"))
     state_path = pathlib.Path(args.state)
-    prev = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+    prev: dict[str, Any] = {}
+    if state_path.exists():
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prev = loaded
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"[ha-low-ram-health] Warning: resetting unreadable state file {state_path}: {exc}", file=sys.stderr)
 
     ids = (
         list(wl.get("safety_entities", []))
@@ -129,7 +141,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.dry_run:
         state_path.parent.mkdir(parents=True, exist_ok=True)
-        state_path.write_text(json.dumps(new_state, indent=2) + "\n", encoding="utf-8")
+        tmp_path = state_path.with_name(state_path.name + ".tmp")
+        tmp_path.write_text(json.dumps(new_state, indent=2) + "\n", encoding="utf-8")
+        tmp_path.replace(state_path)
         post_webhook(os.environ.get("ALERT_WEBHOOK_URL", ""), alerts)
 
     print(json.dumps({"state": new_state, "alerts": alerts}, indent=2))
